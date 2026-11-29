@@ -40,6 +40,8 @@ jobs:
   run-pipeline:
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    env:
+      PYTHONUNBUFFERED: "1"
 
     steps:
       - name: Checkout repository
@@ -78,13 +80,14 @@ jobs:
               python process_aug_sep.py
             fi
           else
-            python main.py
+            python -u main.py
           fi
 
       - name: Smart Import to Odoo ERP (Fast Batch Dedupe + Post & Pay New)
         if: ${{ inputs.import_to_odoo != 'false' }}
         working-directory: skidata-odoo-share
         env:
+          PYTHONUNBUFFERED: "1"
           TENANT_ID: ${{ secrets.TENANT_ID }}
           CLIENT_ID: ${{ secrets.CLIENT_ID }}
           CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
@@ -105,4 +108,4 @@ jobs:
           IMPORT_LIMIT: ${{ secrets.IMPORT_LIMIT }}
           TARGET_DATE: ${{ inputs.target_date }}
           RUN_TAG: ${{ inputs.run_tag }}
-        run: python main_import.py
+        run: python -u main_import.py
