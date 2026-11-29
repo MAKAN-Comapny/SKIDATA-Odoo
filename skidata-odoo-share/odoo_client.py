@@ -154,7 +154,7 @@ class OdooClient:
         if only_posted:
             domain_base.append(("state", "=", "posted"))
         if require_paid:
-            domain_base.append(("payment_state", "=", "paid"))
+            domain_base.append(("payment_state", "in", ["paid", "in_payment"]))
 
         for idx in range(0, len(unique_sequences), chunk_size):
             chunk = unique_sequences[idx : idx + chunk_size]
@@ -222,7 +222,7 @@ class OdooClient:
                         if r.get("state") == "posted" and existing_entry.get("state") != "posted":
                             records_map[seq] = r
                         # Prioritize paid over not_paid
-                        elif r.get("payment_state") == "paid" and existing_entry.get("payment_state") != "paid":
+                        elif r.get("payment_state") in ("paid", "in_payment") and existing_entry.get("payment_state") not in ("paid", "in_payment"):
                             records_map[seq] = r
             except Exception as exc:
                 print(
@@ -360,7 +360,7 @@ class OdooClient:
                     pay_state = rec.get("payment_state")
 
                     # Case A: Invoice is posted but payment dropped/missing -> Auto-heal payment!
-                    if pay and move_state == "posted" and pay_state != "paid":
+                    if pay and move_state == "posted" and pay_state not in ("paid", "in_payment"):
                         try:
                             self.register_payment(move_id, journal_id=payment_journal_id)
                             entry = {
@@ -395,7 +395,7 @@ class OdooClient:
                                 "ticket_sequence": ticket_sequence,
                                 "move_id": move_id,
                                 "posted": (rec.get("state") == "posted"),
-                                "paid": (rec.get("payment_state") == "paid"),
+                                "paid": (rec.get("payment_state") in ("paid", "in_payment")),
                                 "healed": True,
                             }
                             results["created"].append(entry)
@@ -553,14 +553,20 @@ class OdooClient:
                                 self.action_post(m_id)
                                 entry["posted"] = True
                             except Exception as p_err:
-                                entry["post_error"] = str(p_err)
+                                if "already posted" in str(p_err).lower():
+                                    entry["posted"] = True
+                                else:
+                                    entry["post_error"] = str(p_err)
 
                         if pay and entry["posted"]:
                             try:
                                 self.register_payment(m_id, journal_id=payment_journal_id)
                                 entry["paid"] = True
                             except Exception as pay_err:
-                                entry["pay_error"] = str(pay_err)
+                                if "already paid" in str(pay_err).lower():
+                                    entry["paid"] = True
+                                else:
+                                    entry["pay_error"] = str(pay_err)
 
                         existing_sequences_set.add(seq)
                         results["created"].append(entry)
