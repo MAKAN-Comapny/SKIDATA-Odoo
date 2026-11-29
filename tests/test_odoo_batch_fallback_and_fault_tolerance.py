@@ -161,9 +161,10 @@ class TestOdooBatchFaultTolerance(unittest.TestCase):
             [],  # 1. get_existing_records_map
             [201, 202],  # 2. Batch create succeeds
             True,  # 3. Batch post succeeds
-            881,  # 4. wizard create for 201
-            True,  # 5. action_create_payments 201
-            xmlrpc.client.Fault(3, "AccountingPeriodClosed: Journal 99 is locked"),  # 6. wizard create for 202 fails!
+            xmlrpc.client.Fault(99, "Batch payment disabled or multiple moves rejected"),  # 4. Batch pay fails!
+            881,  # 5. wizard create for 201 (fallback)
+            True,  # 6. action_create_payments 201
+            xmlrpc.client.Fault(3, "AccountingPeriodClosed: Journal 99 is locked"),  # 7. wizard create for 202 fails!
         ]
 
         client = OdooClient()
@@ -193,8 +194,7 @@ class TestOdooBatchFaultTolerance(unittest.TestCase):
             Exception("504 Gateway Time-out"),  # 2. Batch create transient error
             [301, 302],  # 3. Batch create retry succeeds!
             True,  # 4. Batch post succeeds
-            771, True,  # 5-6. pay 301
-            772, True,  # 7-8. pay 302
+            771, True,  # 5-6. batch pay 301 and 302
         ]
 
         client = OdooClient()
@@ -330,28 +330,16 @@ class TestOdooBatchFaultTolerance(unittest.TestCase):
             # Chunk 1:
             chunk1_ids,  # batch create 50
             True,  # batch post 50
-        ]
-        # Payments for chunk 1: 50 * (wizard_id, pay_result)
-        for w_id in range(2001, 2051):
-            side_effects.extend([w_id, True])
-
-        # Chunk 2:
-        side_effects.extend([
+            2001, True,  # batch pay 50
+            # Chunk 2:
             chunk2_ids,  # batch create 50
             True,  # batch post 50
-        ])
-        # Payments for chunk 2:
-        for w_id in range(2051, 2101):
-            side_effects.extend([w_id, True])
-
-        # Chunk 3:
-        side_effects.extend([
+            2051, True,  # batch pay 50
+            # Chunk 3:
             chunk3_ids,  # batch create 25
             True,  # batch post 25
-        ])
-        # Payments for chunk 3:
-        for w_id in range(2101, 2126):
-            side_effects.extend([w_id, True])
+            2101, True,  # batch pay 25
+        ]
 
         self.mock_models.execute_kw.side_effect = side_effects
 
@@ -399,8 +387,7 @@ class TestOdooBatchFaultTolerance(unittest.TestCase):
             # Brand new batch (tkt_NEW1, tkt_NEW2):
             [401, 402],  # 7. batch create
             True,  # 8. batch post
-            803, True,  # 9-10. pay 401
-            804, True,  # 11-12. pay 402
+            803, True,  # 9-10. batch pay 401 & 402
         ]
 
         client = OdooClient()

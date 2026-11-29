@@ -283,7 +283,23 @@ class OdooClient:
             "account.payment.register", "create", vals, context=ctx
         )
         return self._execute(
-            "account.payment.register", "action_create_payments", [wizard_id]
+            "account.payment.register", "action_create_payments", [wizard_id], context=ctx
+        )
+
+    def register_payments_batch(self, move_ids, journal_id=None):
+        """
+        Register a full payment against multiple posted invoices
+        in a single wizard call.
+        """
+        if not move_ids:
+            return True
+        ctx = {"active_model": "account.move", "active_ids": list(move_ids)}
+        vals = {"journal_id": journal_id} if journal_id else {}
+        wizard_id = self._execute(
+            "account.payment.register", "create", vals, context=ctx
+        )
+        return self._execute(
+            "account.payment.register", "action_create_payments", [wizard_id], context=ctx
         )
 
     def process_batch(
@@ -461,7 +477,8 @@ class OdooClient:
                                     f"(move {m_id}): {single_post_exc}"
                                 )
 
-                # Payments per move (guarantees 1:1 financial reconciliation per ticket)
+                # Payments: fast batch payment first, with automatic 1-by-1 fallback
+                batch_entries = []
                 for (seq, _), m_id, was_posted in zip(chunk, move_ids, posted_flags):
                     entry = {
                         "ticket_sequence": seq,
@@ -471,16 +488,36 @@ class OdooClient:
                     }
                     if not was_posted and m_id in post_errors:
                         entry["post_error"] = post_errors[m_id]
+                    batch_entries.append(entry)
 
-                    if pay and was_posted:
+                if pay:
+                    posted_moves = [e["move_id"] for e in batch_entries if e["posted"]]
+                    batch_pay_ok = False
+                    if posted_moves:
                         try:
-                            self.register_payment(m_id, journal_id=payment_journal_id)
-                            entry["paid"] = True
-                        except Exception as pay_err:
-                            entry["pay_error"] = str(pay_err)
+                            self.register_payments_batch(posted_moves, journal_id=payment_journal_id)
+                            batch_pay_ok = True
+                            for e in batch_entries:
+                                if e["posted"]:
+                                    e["paid"] = True
+                        except Exception as batch_pay_err:
+                            print(
+                                f"Warning: Batch {batch_num} payment failed: {batch_pay_err!r}. "
+                                "Falling back to individual payments..."
+                            )
 
-                    existing_sequences_set.add(seq)
-                    results["created"].append(entry)
+                    if not batch_pay_ok:
+                        for e in batch_entries:
+                            if e["posted"] and not e["paid"]:
+                                try:
+                                    self.register_payment(e["move_id"], journal_id=payment_journal_id)
+                                    e["paid"] = True
+                                except Exception as pay_err:
+                                    e["pay_error"] = str(pay_err)
+
+                for e in batch_entries:
+                    existing_sequences_set.add(e["ticket_sequence"])
+                    results["created"].append(e)
 
                 print(
                     f"  [Progress] Batch {batch_num}/{total_batches}: Ingested {len(chunk)} tickets "
