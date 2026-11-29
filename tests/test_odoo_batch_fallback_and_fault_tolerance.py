@@ -212,6 +212,14 @@ class TestOdooBatchFaultTolerance(unittest.TestCase):
         self.assertTrue(results["created"][1]["paid"])
         self.assertEqual(results["failed"], [])
 
+        # Verify action_post_batch passed exact list of IDs [301, 302] without double-nesting
+        post_calls = [
+            c for c in self.mock_models.execute_kw.call_args_list if len(c[0]) > 4 and c[0][4] == "action_post"
+        ]
+        self.assertTrue(len(post_calls) >= 1)
+        # 6th arg in execute_kw is the positional args list: should be [[301, 302]]
+        self.assertEqual(post_calls[0][0][5], [[301, 302]])
+
     @patch("odoo_client.xmlrpc.client.ServerProxy")
     def test_draft_recovery_in_fallback_prevents_duplicate_creation(self, mock_proxy_cls):
         """

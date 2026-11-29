@@ -270,7 +270,7 @@ class OdooClient:
         """
         if not move_ids:
             return True
-        return self._execute("account.move", "action_post", [list(move_ids)])
+        return self._execute("account.move", "action_post", list(move_ids))
 
     def register_payment(self, move_id, journal_id=None):
         """
@@ -461,7 +461,7 @@ class OdooClient:
                                     f"(move {m_id}): {single_post_exc}"
                                 )
 
-                # Payments per move
+                # Payments per move (guarantees 1:1 financial reconciliation per ticket)
                 for (seq, _), m_id, was_posted in zip(chunk, move_ids, posted_flags):
                     entry = {
                         "ticket_sequence": seq,
