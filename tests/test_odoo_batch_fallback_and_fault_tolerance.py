@@ -243,6 +243,216 @@ class TestOdooBatchFaultTolerance(unittest.TestCase):
         self.assertTrue(results["created"][0]["posted"])
         self.assertTrue(results["created"][0]["paid"])
 
+    @patch("odoo_client.xmlrpc.client.ServerProxy")
+    def test_batch_size_none_or_zero_defensively_sanitized(self, mock_proxy_cls):
+        """
+        Verify that passing batch_size=None or batch_size=0 does not crash with
+        TypeError or ZeroDivisionError, but safely defaults to a positive integer.
+        """
+        mock_proxy_cls.side_effect = self._proxy_factory
+        self.mock_models.execute_kw.side_effect = [
+            [],  # get_existing_records_map
+            [101],  # batch create
+            True,  # batch post
+            501, True,  # pay
+            [],  # get_existing_records_map
+            [102],  # batch create
+            True,  # batch post
+            502, True,  # pay
+        ]
+
+        client = OdooClient()
+        p1 = [("tkt_NONE", {"ticket_sequence": "tkt_NONE"})]
+        res1 = client.process_batch(p1, post=True, pay=True, payment_journal_id=99, pacing_delay=0, batch_size=None)
+        self.assertEqual(len(res1["created"]), 1)
+
+        p2 = [("tkt_ZERO", {"ticket_sequence": "tkt_ZERO"})]
+        res2 = client.process_batch(p2, post=True, pay=True, payment_journal_id=99, pacing_delay=0, batch_size=0)
+        self.assertEqual(len(res2["created"]), 1)
+
+    @patch("odoo_client.xmlrpc.client.ServerProxy")
+    def test_empty_payloads_list_returns_clean_results(self, mock_proxy_cls):
+        """Verify that passing an empty payloads list returns safely without RPC calls."""
+        mock_proxy_cls.side_effect = self._proxy_factory
+        client = OdooClient()
+        res = client.process_batch([])
+        self.assertEqual(res, {"created": [], "skipped_duplicate": [], "failed": []})
+
+    @patch("odoo_client.xmlrpc.client.ServerProxy")
+    def test_missing_ticket_sequence_isolated_as_failed(self, mock_proxy_cls):
+        """
+        Payloads with blank or missing ticket_sequence must be isolated in results['failed']
+        without halting valid tickets in the same run.
+        """
+        mock_proxy_cls.side_effect = self._proxy_factory
+        self.mock_models.execute_kw.side_effect = [
+            [],  # get_existing_records_map for valid ticket
+            [201],  # batch create valid ticket
+            True,  # batch post
+        ]
+
+        client = OdooClient()
+        payloads = [
+            ("", {"price_unit": 10}),  # missing ticket_sequence
+            ("tkt_VALID", {"ticket_sequence": "tkt_VALID", "price_unit": 20}),
+            ("tkt_BLANK", {"ticket_sequence": "   ", "price_unit": 30}),  # whitespace only
+        ]
+
+        res = client.process_batch(payloads, post=True, pay=False, pacing_delay=0)
+        self.assertEqual(len(res["failed"]), 2)
+        self.assertIn("Missing ticket_sequence", res["failed"][0]["error"])
+        self.assertIn("Missing ticket_sequence", res["failed"][1]["error"])
+        self.assertEqual(len(res["created"]), 1)
+        self.assertEqual(res["created"][0]["ticket_sequence"], "tkt_VALID")
+
+    @patch("odoo_client.xmlrpc.client.ServerProxy")
+    def test_large_batch_multi_chunk_processing(self, mock_proxy_cls):
+        """
+        Verify that 125 tickets are split cleanly across 3 chunks of 50, 50, 25 (batch_size=50).
+        All 125 invoices are created, posted, and paid.
+        """
+        mock_proxy_cls.side_effect = self._proxy_factory
+
+        chunk1_ids = list(range(1001, 1051))  # 50 IDs
+        chunk2_ids = list(range(1051, 1101))  # 50 IDs
+        chunk3_ids = list(range(1101, 1126))  # 25 IDs
+
+        side_effects = [
+            [],  # initial get_existing_records_map
+            # Chunk 1:
+            chunk1_ids,  # batch create 50
+            True,  # batch post 50
+        ]
+        # Payments for chunk 1: 50 * (wizard_id, pay_result)
+        for w_id in range(2001, 2051):
+            side_effects.extend([w_id, True])
+
+        # Chunk 2:
+        side_effects.extend([
+            chunk2_ids,  # batch create 50
+            True,  # batch post 50
+        ])
+        # Payments for chunk 2:
+        for w_id in range(2051, 2101):
+            side_effects.extend([w_id, True])
+
+        # Chunk 3:
+        side_effects.extend([
+            chunk3_ids,  # batch create 25
+            True,  # batch post 25
+        ])
+        # Payments for chunk 3:
+        for w_id in range(2101, 2126):
+            side_effects.extend([w_id, True])
+
+        self.mock_models.execute_kw.side_effect = side_effects
+
+        client = OdooClient()
+        payloads = [
+            (f"TKT_{i:04d}", {"ticket_sequence": f"TKT_{i:04d}"})
+            for i in range(1, 126)
+        ]
+
+        res = client.process_batch(
+            payloads, post=True, pay=True, payment_journal_id=99, pacing_delay=0, batch_size=50
+        )
+
+        self.assertEqual(len(res["created"]), 125)
+        self.assertEqual(len(res["skipped_duplicate"]), 0)
+        self.assertEqual(len(res["failed"]), 0)
+        self.assertTrue(all(r["posted"] and r["paid"] for r in res["created"]))
+
+    @patch("odoo_client.xmlrpc.client.ServerProxy")
+    def test_mixed_batch_dedup_healing_and_creation(self, mock_proxy_cls):
+        """
+        Verify that a mixed batch containing:
+        1. Duplicate ticket (already posted & paid) -> skipped
+        2. Draft ticket -> auto-healed (posted & paid)
+        3. Unpaid posted ticket -> auto-healed (paid)
+        4. Bad payload (empty sequence) -> failed
+        5. Brand new tickets (2 tickets) -> batch created, posted, and paid
+        """
+        mock_proxy_cls.side_effect = self._proxy_factory
+
+        # get_existing_records_map returns records for tkt_DUP, tkt_DRAFT, tkt_UNPAID
+        existing_records = [
+            {"id": 301, "ticket_sequence": "tkt_DUP", "state": "posted", "payment_state": "paid"},
+            {"id": 302, "ticket_sequence": "tkt_DRAFT", "state": "draft", "payment_state": "not_paid"},
+            {"id": 303, "ticket_sequence": "tkt_UNPAID", "state": "posted", "payment_state": "not_paid"},
+        ]
+
+        self.mock_models.execute_kw.side_effect = [
+            existing_records,  # 1. get_existing_records_map
+            # Auto-heal tkt_DRAFT:
+            True,  # 2. action_post 302
+            801, True,  # 3-4. wizard create & pay 302
+            # Auto-heal tkt_UNPAID:
+            802, True,  # 5-6. wizard create & pay 303
+            # Brand new batch (tkt_NEW1, tkt_NEW2):
+            [401, 402],  # 7. batch create
+            True,  # 8. batch post
+            803, True,  # 9-10. pay 401
+            804, True,  # 11-12. pay 402
+        ]
+
+        client = OdooClient()
+        payloads = [
+            ("tkt_DUP", {"ticket_sequence": "tkt_DUP"}),
+            ("tkt_DRAFT", {"ticket_sequence": "tkt_DRAFT"}),
+            ("tkt_UNPAID", {"ticket_sequence": "tkt_UNPAID"}),
+            ("", {}),  # invalid
+            ("tkt_NEW1", {"ticket_sequence": "tkt_NEW1"}),
+            ("tkt_NEW2", {"ticket_sequence": "tkt_NEW2"}),
+        ]
+
+        res = client.process_batch(
+            payloads, post=True, pay=True, payment_journal_id=99, pacing_delay=0, batch_size=50
+        )
+
+        self.assertEqual(len(res["skipped_duplicate"]), 1)
+        self.assertEqual(res["skipped_duplicate"], ["tkt_DUP"])
+
+        self.assertEqual(len(res["failed"]), 1)
+
+        self.assertEqual(len(res["created"]), 4)
+        healed_seqs = [r["ticket_sequence"] for r in res["created"] if r.get("healed")]
+        new_seqs = [r["ticket_sequence"] for r in res["created"] if not r.get("healed")]
+        self.assertEqual(healed_seqs, ["tkt_DRAFT", "tkt_UNPAID"])
+        self.assertEqual(new_seqs, ["tkt_NEW1", "tkt_NEW2"])
+        self.assertTrue(all(r["posted"] and r["paid"] for r in res["created"]))
+
+    @patch("odoo_client.xmlrpc.client.ServerProxy")
+    def test_batch_create_count_mismatch_triggers_safe_fallback(self, mock_proxy_cls):
+        """
+        If batch create unexpectedly returns fewer IDs than payloads (e.g. 1 ID for 2 payloads),
+        the system must reject the batch and fall back to 1-by-1 per-row isolation
+        to prevent ID-to-payload misattribution.
+        """
+        mock_proxy_cls.side_effect = self._proxy_factory
+
+        self.mock_models.execute_kw.side_effect = [
+            [],  # 1. get_existing_records_map
+            [501],  # 2. batch create returns only 1 ID for 2 payloads (mismatch anomaly!)
+            # --- Fallback 1-by-1 ---
+            [],  # 3. search tkt_A -> none
+            501,  # 4. create tkt_A -> 501
+            True,  # 5. post tkt_A
+            [],  # 6. search tkt_B -> none
+            502,  # 7. create tkt_B -> 502
+            True,  # 8. post tkt_B
+        ]
+
+        client = OdooClient()
+        payloads = [
+            ("tkt_A", {"ticket_sequence": "tkt_A"}),
+            ("tkt_B", {"ticket_sequence": "tkt_B"}),
+        ]
+
+        res = client.process_batch(payloads, post=True, pay=False, pacing_delay=0)
+        self.assertEqual(len(res["created"]), 2)
+        self.assertEqual(res["created"][0]["move_id"], 501)
+        self.assertEqual(res["created"][1]["move_id"], 502)
+
 
 if __name__ == "__main__":
     unittest.main()

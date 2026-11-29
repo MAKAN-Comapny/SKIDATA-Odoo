@@ -308,6 +308,7 @@ class OdooClient:
         if pay:
             post = True
 
+        batch_size = max(1, batch_size or 50)
         results = {"created": [], "skipped_duplicate": [], "failed": []}
 
         # 1. Fast Batch Query for all ticket sequences if not provided
@@ -485,7 +486,7 @@ class OdooClient:
                     f"  [Progress] Batch {batch_num}/{total_batches}: Ingested {len(chunk)} tickets "
                     f"(Total created: {len(results['created'])}/{total_brand_new})"
                 )
-                if pacing_delay > 0:
+                if pacing_delay and pacing_delay > 0:
                     time.sleep(pacing_delay)
 
             else:
@@ -526,6 +527,8 @@ class OdooClient:
 
                         existing_sequences_set.add(seq)
                         results["created"].append(entry)
+                        if pacing_delay and pacing_delay > 0:
+                            time.sleep(pacing_delay)
                     except Exception as row_err:
                         results["failed"].append({"ticket_sequence": seq, "error": str(row_err)})
 
