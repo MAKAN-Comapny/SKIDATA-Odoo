@@ -71,6 +71,10 @@ def is_transient_rpc_error(exc: Exception) -> bool:
 
 class OdooClient:
     def __init__(self):
+        try:
+            socket.setdefaulttimeout(45)
+        except Exception:
+            pass
         self.url = config.ODOO_URL
         self.db = config.ODOO_DB
         common = xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/common")
@@ -242,9 +246,31 @@ class OdooClient:
         """Create a single draft invoice. Returns the new move id."""
         return self._execute("account.move", "create", payload)
 
+    def create_invoices_batch(self, payloads_list):
+        """
+        Attempt to create a batch of draft invoices in a single RPC call.
+        Returns a list of move_ids.
+        """
+        if not payloads_list:
+            return []
+        res = self._execute("account.move", "create", payloads_list)
+        if isinstance(res, int):
+            return [res]
+        if isinstance(res, (list, tuple)):
+            return list(res)
+        raise ValueError(f"Unexpected return type from batch create: {type(res)}")
+
     def action_post(self, move_id):
         """Validate (post) a draft invoice."""
         return self._execute("account.move", "action_post", [move_id])
+
+    def action_post_batch(self, move_ids):
+        """
+        Validate (post) multiple draft invoices in a single RPC call.
+        """
+        if not move_ids:
+            return True
+        return self._execute("account.move", "action_post", [list(move_ids)])
 
     def register_payment(self, move_id, journal_id=None):
         """
@@ -268,14 +294,16 @@ class OdooClient:
         payment_journal_id=None,
         pacing_delay=0.08,
         existing_sequences_set=None,
+        batch_size=50,
     ):
         """
         ticket_payloads: list of (access_id_or_ticket_sequence, payload) tuples.
         post: validate (action_post) each created invoice.
         pay: register a full payment for each invoice (implies post=True).
-        pacing_delay: sleep in seconds between CREATIONS to protect Odoo web workers (default: 80ms).
+        pacing_delay: sleep in seconds between batches to protect Odoo web workers (default: 80ms).
         existing_sequences_set: optional set of ticket_sequences known to exist already in Odoo.
                                 If None, auto-fetches using get_existing_ticket_sequences().
+        batch_size: number of draft invoices created per RPC call (default: 50).
         """
         if pay:
             post = True
@@ -295,7 +323,9 @@ class OdooClient:
         else:
             existing_sequences_set = set(existing_sequences_set)
 
-        # 2. Process payloads
+        # 2. Separate into existing records (skip or auto-heal) vs brand new tickets
+        seen_in_this_run = set(existing_sequences_set)
+        brand_new_payloads = []
         for key, payload in ticket_payloads:
             ticket_sequence = str(payload.get("ticket_sequence") or "").strip()
             if not ticket_sequence:
@@ -304,116 +334,199 @@ class OdooClient:
                 )
                 continue
 
-            try:
-                # Deduplication & Auto-Heal for Existing Records
-                if ticket_sequence in existing_sequences_set:
-                    rec = existing_records_map.get(ticket_sequence)
-                    if rec:
-                        move_id = rec.get("id")
-                        move_state = rec.get("state")
-                        pay_state = rec.get("payment_state")
+            # Deduplication & Auto-Heal for Existing / Intra-File Records
+            if ticket_sequence in seen_in_this_run:
+                rec = existing_records_map.get(ticket_sequence)
+                if rec:
+                    move_id = rec.get("id")
+                    move_state = rec.get("state")
+                    pay_state = rec.get("payment_state")
 
-                        # Case A: Invoice is posted but payment dropped/missing -> Auto-heal payment!
-                        if pay and move_state == "posted" and pay_state != "paid":
-                            try:
+                    # Case A: Invoice is posted but payment dropped/missing -> Auto-heal payment!
+                    if pay and move_state == "posted" and pay_state != "paid":
+                        try:
+                            self.register_payment(move_id, journal_id=payment_journal_id)
+                            entry = {
+                                "ticket_sequence": ticket_sequence,
+                                "move_id": move_id,
+                                "posted": True,
+                                "paid": True,
+                                "healed": True,
+                            }
+                            results["created"].append(entry)
+                            rec["payment_state"] = "paid"
+                            continue
+                        except Exception as pay_exc:
+                            results["failed"].append(
+                                {
+                                    "ticket_sequence": ticket_sequence,
+                                    "error": f"Failed to register payment on existing posted move {move_id}: {pay_exc}",
+                                }
+                            )
+                            continue
+
+                    # Case B: Invoice exists in draft -> Auto-heal post and pay!
+                    elif move_state == "draft":
+                        try:
+                            if post:
+                                self.action_post(move_id)
+                                rec["state"] = "posted"
+                            if pay:
                                 self.register_payment(move_id, journal_id=payment_journal_id)
-                                entry = {
-                                    "ticket_sequence": ticket_sequence,
-                                    "move_id": move_id,
-                                    "posted": True,
-                                    "paid": True,
-                                    "healed": True,
-                                }
-                                results["created"].append(entry)
                                 rec["payment_state"] = "paid"
-                                continue
-                            except Exception as pay_exc:
-                                results["failed"].append(
-                                    {
-                                        "ticket_sequence": ticket_sequence,
-                                        "error": f"Failed to register payment on existing posted move {move_id}: {pay_exc}",
-                                    }
-                                )
-                                continue
-
-                        # Case B: Invoice exists in draft -> Auto-heal post and pay!
-                        elif move_state == "draft":
-                            try:
-                                if post:
-                                    self.action_post(move_id)
-                                    rec["state"] = "posted"
-                                if pay:
-                                    self.register_payment(move_id, journal_id=payment_journal_id)
-                                    rec["payment_state"] = "paid"
-                                entry = {
+                            entry = {
+                                "ticket_sequence": ticket_sequence,
+                                "move_id": move_id,
+                                "posted": (rec.get("state") == "posted"),
+                                "paid": (rec.get("payment_state") == "paid"),
+                                "healed": True,
+                            }
+                            results["created"].append(entry)
+                            continue
+                        except Exception as draft_exc:
+                            results["failed"].append(
+                                {
                                     "ticket_sequence": ticket_sequence,
-                                    "move_id": move_id,
-                                    "posted": (rec.get("state") == "posted"),
-                                    "paid": (rec.get("payment_state") == "paid"),
-                                    "healed": True,
+                                    "error": f"Failed to post/pay draft move {move_id}: {draft_exc}",
                                 }
-                                results["created"].append(entry)
-                                continue
-                            except Exception as draft_exc:
-                                results["failed"].append(
-                                    {
-                                        "ticket_sequence": ticket_sequence,
-                                        "error": f"Failed to post/pay draft move {move_id}: {draft_exc}",
-                                    }
-                                )
-                                continue
+                            )
+                            continue
 
-                    # Case C: Fully posted & paid (or external duplicate set provided) -> Skip duplicate cleanly
-                    results["skipped_duplicate"].append(ticket_sequence)
-                    continue
+                # Case C: Fully posted & paid OR intra-file duplicate -> Skip duplicate cleanly
+                results["skipped_duplicate"].append(ticket_sequence)
+                continue
 
-                try:
-                    move_id = self.create_invoice(payload)
-                except Exception as create_exc:
-                    # If invoice was already created in draft, recover its existing move_id
-                    draft_ids = self._execute(
-                        "account.move",
-                        "search",
-                        [("ticket_sequence", "=", ticket_sequence)],
-                        limit=1,
+            # Brand new ticket to ingest
+            seen_in_this_run.add(ticket_sequence)
+            brand_new_payloads.append((ticket_sequence, payload))
+
+        if not brand_new_payloads:
+            return results
+
+        # 3. Process brand new tickets in batches with automatic 1-by-1 fallback
+        total_brand_new = len(brand_new_payloads)
+        total_batches = (total_brand_new + batch_size - 1) // batch_size
+        print(
+            f"Ingesting {total_brand_new} brand new tickets in {total_batches} batch(es) "
+            f"(batch_size={batch_size})..."
+        )
+
+        for b_idx in range(0, total_brand_new, batch_size):
+            chunk = brand_new_payloads[b_idx : b_idx + batch_size]
+            batch_num = (b_idx // batch_size) + 1
+            chunk_payloads = [p for _, p in chunk]
+
+            batch_created = False
+            move_ids = []
+
+            # FAST PATH: Try batch creation of the draft invoices
+            try:
+                move_ids = self.create_invoices_batch(chunk_payloads)
+                if len(move_ids) == len(chunk):
+                    batch_created = True
+                else:
+                    print(
+                        f"Warning: Batch {batch_num} returned {len(move_ids)} IDs for {len(chunk)} payloads. "
+                        "Falling back to 1-by-1 per-row isolation..."
                     )
-                    if draft_ids:
-                        move_id = draft_ids[0]
-                    else:
-                        raise create_exc
+            except Exception as batch_exc:
+                print(
+                    f"Warning: Batch {batch_num} create failed: {batch_exc!r}. "
+                    "Falling back to 1-by-1 per-row isolation..."
+                )
 
-                entry = {
-                    "ticket_sequence": ticket_sequence,
-                    "move_id": move_id,
-                    "posted": False,
-                    "paid": False,
-                }
-
+            if batch_created:
+                # Batch post
+                post_errors = {}
+                posted_flags = [False] * len(move_ids)
                 if post:
                     try:
-                        self.action_post(move_id)
-                        entry["posted"] = True
-                    except Exception as exc:  # noqa: BLE001
-                        entry["post_error"] = str(exc)
+                        self.action_post_batch(move_ids)
+                        posted_flags = [True] * len(move_ids)
+                    except Exception as post_exc:
+                        print(
+                            f"Warning: Batch {batch_num} post failed: {post_exc!r}. "
+                            "Falling back to individual post..."
+                        )
+                        for idx, m_id in enumerate(move_ids):
+                            try:
+                                self.action_post(m_id)
+                                posted_flags[idx] = True
+                            except Exception as single_post_exc:
+                                post_errors[m_id] = str(single_post_exc)
+                                chunk_seq = chunk[idx][0]
+                                print(
+                                    f"Warning: Individual post failed for ticket {chunk_seq} "
+                                    f"(move {m_id}): {single_post_exc}"
+                                )
 
-                if pay and entry["posted"]:
-                    try:
-                        self.register_payment(move_id, journal_id=payment_journal_id)
-                        entry["paid"] = True
-                    except Exception as exc:  # noqa: BLE001
-                        entry["pay_error"] = str(exc)
+                # Payments per move
+                for (seq, _), m_id, was_posted in zip(chunk, move_ids, posted_flags):
+                    entry = {
+                        "ticket_sequence": seq,
+                        "move_id": m_id,
+                        "posted": was_posted,
+                        "paid": False,
+                    }
+                    if not was_posted and m_id in post_errors:
+                        entry["post_error"] = post_errors[m_id]
 
-                # Track locally to protect against intra-file duplicates
-                existing_sequences_set.add(ticket_sequence)
-                results["created"].append(entry)
+                    if pay and was_posted:
+                        try:
+                            self.register_payment(m_id, journal_id=payment_journal_id)
+                            entry["paid"] = True
+                        except Exception as pay_err:
+                            entry["pay_error"] = str(pay_err)
 
-                # Micro-pacing applied ONLY when creating invoices, not when skipping duplicates
+                    existing_sequences_set.add(seq)
+                    results["created"].append(entry)
+
+                print(
+                    f"  [Progress] Batch {batch_num}/{total_batches}: Ingested {len(chunk)} tickets "
+                    f"(Total created: {len(results['created'])}/{total_brand_new})"
+                )
                 if pacing_delay > 0:
                     time.sleep(pacing_delay)
 
-            except Exception as exc:  # noqa: BLE001
-                results["failed"].append(
-                    {"ticket_sequence": ticket_sequence, "error": str(exc)}
-                )
+            else:
+                # SAFE 1-BY-1 FALLBACK WITH ZERO DATA LOSS AND PER-ROW ISOLATION
+                for seq, payload in chunk:
+                    try:
+                        # Check if draft was already created in Odoo before failure
+                        draft_ids = self._execute(
+                            "account.move",
+                            "search",
+                            [("ticket_sequence", "=", seq)],
+                            limit=1,
+                        )
+                        if draft_ids:
+                            m_id = draft_ids[0]
+                        else:
+                            m_id = self.create_invoice(payload)
+
+                        entry = {
+                            "ticket_sequence": seq,
+                            "move_id": m_id,
+                            "posted": False,
+                            "paid": False,
+                        }
+                        if post:
+                            try:
+                                self.action_post(m_id)
+                                entry["posted"] = True
+                            except Exception as p_err:
+                                entry["post_error"] = str(p_err)
+
+                        if pay and entry["posted"]:
+                            try:
+                                self.register_payment(m_id, journal_id=payment_journal_id)
+                                entry["paid"] = True
+                            except Exception as pay_err:
+                                entry["pay_error"] = str(pay_err)
+
+                        existing_sequences_set.add(seq)
+                        results["created"].append(entry)
+                    except Exception as row_err:
+                        results["failed"].append({"ticket_sequence": seq, "error": str(row_err)})
 
         return results
