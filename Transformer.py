@@ -263,8 +263,9 @@ def _build_analytics_distribution(
     location: str, region: str, service: str, sub_service: str
 ) -> str:
     """
-    Build Odoo analytics JSON: {"location_id":100, "region_id":100, ...}
-    Example: {"54":100, "115":100, "135":100, "131":100}
+    Build Odoo analytics JSON with every tag in one key: {"location,region,service,sub_service": 100}
+    Example: {"54,115,135,131": 100}
+    One key makes Odoo write one analytic row per invoice line; a key per tag makes one row per tag.
     """
     ids = []
     for value, lookup in (
@@ -277,8 +278,10 @@ def _build_analytics_distribution(
         if analytic_id is not None:
             ids.append(analytic_id)
 
-    parts = [f'"{analytic_id}":{ANALYTICS_DISTRIBUTION_PERCENT}' for analytic_id in ids]
-    return "{" + ", ".join(parts) + "}"
+    if not ids:
+        return "{}"
+    key = ",".join(str(analytic_id) for analytic_id in ids)
+    return f'{{"{key}": {ANALYTICS_DISTRIBUTION_PERCENT}}}'
 
 
 def _as_date_only(value):
